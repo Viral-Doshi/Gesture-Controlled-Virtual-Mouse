@@ -1,27 +1,17 @@
-# Imports
+import math
+import time
+from enum import IntEnum
 
 import cv2
 import mediapipe as mp
 import pyautogui
-import math
-from enum import IntEnum
-from ctypes import cast, POINTER
-from comtypes import CLSCTX_ALL
-from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-from google.protobuf.json_format import MessageToDict
-import screen_brightness_control as sbcontrol
 
-pyautogui.FAILSAFE = False
-mp_drawing = mp.solutions.drawing_utils
+
 mp_hands = mp.solutions.hands
+mp_drawing = mp.solutions.drawing_utils
 
-# Gesture Encodings 
+
 class Gest(IntEnum):
-    # Binary Encoded
-    """
-    Enum for mapping all hand gesture to binary number.
-    """
-
     FIST = 0
     PINKY = 1
     RING = 2
@@ -30,571 +20,384 @@ class Gest(IntEnum):
     INDEX = 8
     FIRST2 = 12
     LAST4 = 15
-    THUMB = 16    
+    THUMB = 16
     PALM = 31
-    
-    # Extra Mappings
     V_GEST = 33
     TWO_FINGER_CLOSED = 34
     PINCH_MAJOR = 35
     PINCH_MINOR = 36
 
-# Multi-handedness Labels
+
 class HLabel(IntEnum):
     MINOR = 0
     MAJOR = 1
 
-# Convert Mediapipe Landmarks to recognizable Gestures
+
 class HandRecog:
-    """
-    Convert Mediapipe Landmarks to recognizable Gestures.
-    """
-    
+    """Recognize a pose after it stays stable for several frames."""
+
+    STABLE_FRAMES = 4
+
     def __init__(self, hand_label):
-        """
-        Constructs all the necessary attributes for the HandRecog object.
-
-        Parameters
-        ----------
-            finger : int
-                Represent gesture corresponding to Enum 'Gest',
-                stores computed gesture for current frame.
-            ori_gesture : int
-                Represent gesture corresponding to Enum 'Gest',
-                stores gesture being used.
-            prev_gesture : int
-                Represent gesture corresponding to Enum 'Gest',
-                stores gesture computed for previous frame.
-            frame_count : int
-                total no. of frames since 'ori_gesture' is updated.
-            hand_result : Object
-                Landmarks obtained from mediapipe.
-            hand_label : int
-                Represents multi-handedness corresponding to Enum 'HLabel'.
-        """
-
-        self.finger = 0
-        self.ori_gesture = Gest.PALM
-        self.prev_gesture = Gest.PALM
-        self.frame_count = 0
-        self.hand_result = None
         self.hand_label = hand_label
-    
-    def update_hand_result(self, hand_result):
-        self.hand_result = hand_result
+        self.reset()
 
-    def get_signed_dist(self, point):
-        """
-        returns signed euclidean distance between 'point'.
+    def reset(self):
+        self.candidate = Gest.PALM
+        self.frames = 0
 
-        Parameters
-        ----------
-        point : list contaning two elements of type list/tuple which represents 
-            landmark point.
-        
-        Returns
-        -------
-        float
-        """
-        sign = -1
-        if self.hand_result.landmark[point[0]].y < self.hand_result.landmark[point[1]].y:
-            sign = 1
-        dist = (self.hand_result.landmark[point[0]].x - self.hand_result.landmark[point[1]].x)**2
-        dist += (self.hand_result.landmark[point[0]].y - self.hand_result.landmark[point[1]].y)**2
-        dist = math.sqrt(dist)
-        return dist*sign
-    
-    def get_dist(self, point):
-        """
-        returns euclidean distance between 'point'.
-
-        Parameters
-        ----------
-        point : list contaning two elements of type list/tuple which represents 
-            landmark point.
-        
-        Returns
-        -------
-        float
-        """
-        dist = (self.hand_result.landmark[point[0]].x - self.hand_result.landmark[point[1]].x)**2
-        dist += (self.hand_result.landmark[point[0]].y - self.hand_result.landmark[point[1]].y)**2
-        dist = math.sqrt(dist)
-        return dist
-    
-    def get_dz(self,point):
-        """
-        returns absolute difference on z-axis between 'point'.
-
-        Parameters
-        ----------
-        point : list contaning two elements of type list/tuple which represents 
-            landmark point.
-        
-        Returns
-        -------
-        float
-        """
-        return abs(self.hand_result.landmark[point[0]].z - self.hand_result.landmark[point[1]].z)
-    
-    # Function to find Gesture Encoding using current finger_state.
-    # Finger_state: 1 if finger is open, else 0
-    def set_finger_state(self):
-        """
-        set 'finger' by computing ratio of distance between finger tip 
-        , middle knuckle, base knuckle.
-
-        Returns
-        -------
-        None
-        """
-        if self.hand_result == None:
-            return
-
-        points = [[8,5,0],[12,9,0],[16,13,0],[20,17,0]]
-        self.finger = 0
-        self.finger = self.finger | 0 #thumb
-        for idx,point in enumerate(points):
-            
-            dist = self.get_signed_dist(point[:2])
-            dist2 = self.get_signed_dist(point[1:])
-            
-            try:
-                ratio = round(dist/dist2,1)
-            except:
-                ratio = round(dist1/0.01,1)
-
-            self.finger = self.finger << 1
-            if ratio > 0.5 :
-                self.finger = self.finger | 1
-    
-
-    # Handling Fluctations due to noise
-    def get_gesture(self):
-        """
-        returns int representing gesture corresponding to Enum 'Gest'.
-        sets 'frame_count', 'ori_gesture', 'prev_gesture', 
-        handles fluctations due to noise.
-        
-        Returns
-        -------
-        int
-        """
-        if self.hand_result == None:
+    def recognize(self, hand, width, height):
+        if hand is None:
+            self.reset()
             return Gest.PALM
 
-        current_gesture = Gest.PALM
-        if self.finger in [Gest.LAST3,Gest.LAST4] and self.get_dist([8,4]) < 0.05:
-            if self.hand_label == HLabel.MINOR :
-                current_gesture = Gest.PINCH_MINOR
+        # Convert to pixels so horizontal and vertical distances use
+        # the same scale on a widescreen camera.
+        points = [(p.x * width, p.y * height) for p in hand.landmark]
+
+        def distance(a, b):
+            return math.hypot(
+                points[a][0] - points[b][0],
+                points[a][1] - points[b][1],
+            )
+
+        palm = distance(0, 9)
+        if palm < 1:
+            self.reset()
+            return Gest.PALM
+
+        fingers = 0
+        for base in (5, 9, 13, 17):
+            joint = base + 1
+            tip = base + 3
+
+            # A straight finger extends beyond its middle joint and
+            # its tip is farther from the wrist than that joint.
+            extended = (
+                distance(base, tip) > 1.55 * distance(base, joint)
+                and distance(0, tip) > distance(0, joint)
+            )
+            fingers = (fingers << 1) | int(extended)
+
+        if fingers in (Gest.LAST3, Gest.LAST4) and distance(4, 8) < 0.38 * palm:
+            pose = (
+                Gest.PINCH_MAJOR
+                if self.hand_label == HLabel.MAJOR
+                else Gest.PINCH_MINOR
+            )
+        elif fingers == Gest.FIRST2:
+            spacing = max(distance(5, 9), 1)
+            if distance(8, 12) > 1.7 * spacing:
+                pose = Gest.V_GEST
+            elif abs(hand.landmark[8].z - hand.landmark[12].z) * width < 0.65 * palm:
+                pose = Gest.TWO_FINGER_CLOSED
             else:
-                current_gesture = Gest.PINCH_MAJOR
-
-        elif Gest.FIRST2 == self.finger :
-            point = [[8,12],[5,9]]
-            dist1 = self.get_dist(point[0])
-            dist2 = self.get_dist(point[1])
-            ratio = dist1/dist2
-            if ratio > 1.7:
-                current_gesture = Gest.V_GEST
-            else:
-                if self.get_dz([8,12]) < 0.1:
-                    current_gesture =  Gest.TWO_FINGER_CLOSED
-                else:
-                    current_gesture =  Gest.MID
-            
+                pose = Gest.MID
+        elif fingers in (Gest.FIST, Gest.MID, Gest.INDEX):
+            pose = Gest(fingers)
         else:
-            current_gesture =  self.finger
-        
-        if current_gesture == self.prev_gesture:
-            self.frame_count += 1
+            pose = Gest.PALM
+
+        if pose != self.candidate:
+            self.candidate = pose
+            self.frames = 1
         else:
-            self.frame_count = 0
+            self.frames += 1
 
-        self.prev_gesture = current_gesture
+        # None means the hand is visible but the new pose is settling.
+        return pose if self.frames >= self.STABLE_FRAMES else None
 
-        if self.frame_count > 4 :
-            self.ori_gesture = current_gesture
-        return self.ori_gesture
 
-# Executes commands according to detected gestures
 class Controller:
-    """
-    Executes commands according to detected gestures.
+    def __init__(self):
+        self.armed = False
+        self.dragging = False
+        self.previous = None
+        self.pinch_kind = None
+        self.anchor = None
+        self.volume = None
+        self.status = "Ready"
 
-    Attributes
-    ----------
-    tx_old : int
-        previous mouse location x coordinate
-    ty_old : int
-        previous mouse location y coordinate
-    flag : bool
-        true if V gesture is detected
-    grabflag : bool
-        true if FIST gesture is detected
-    pinchmajorflag : bool
-        true if PINCH gesture is detected through MAJOR hand,
-        on x-axis 'Controller.changesystembrightness', 
-        on y-axis 'Controller.changesystemvolume'.
-    pinchminorflag : bool
-        true if PINCH gesture is detected through MINOR hand,
-        on x-axis 'Controller.scrollHorizontal', 
-        on y-axis 'Controller.scrollVertical'.
-    pinchstartxcoord : int
-        x coordinate of hand landmark when pinch gesture is started.
-    pinchstartycoord : int
-        y coordinate of hand landmark when pinch gesture is started.
-    pinchdirectionflag : bool
-        true if pinch gesture movment is along x-axis,
-        otherwise false
-    prevpinchlv : int
-        stores quantized magnitued of prev pinch gesture displacment, from 
-        starting position
-    pinchlv : int
-        stores quantized magnitued of pinch gesture displacment, from 
-        starting position
-    framecount : int
-        stores no. of frames since 'pinchlv' is updated.
-    prev_hand : tuple
-        stores (x, y) coordinates of hand in previous frame.
-    pinch_threshold : float
-        step size for quantization of 'pinchlv'.
-    """
+    def release_drag(self):
+        if self.dragging:
+            # Allow cleanup even if moving to a screen corner triggered
+            # PyAutoGUI's emergency stop.
+            failsafe = pyautogui.FAILSAFE
+            try:
+                pyautogui.FAILSAFE = False
+                pyautogui.mouseUp(button="left", _pause=False)
+            finally:
+                pyautogui.FAILSAFE = failsafe
+                self.dragging = False
 
-    tx_old = 0
-    ty_old = 0
-    trial = True
-    flag = False
-    grabflag = False
-    pinchmajorflag = False
-    pinchminorflag = False
-    pinchstartxcoord = None
-    pinchstartycoord = None
-    pinchdirectionflag = None
-    prevpinchlv = 0
-    pinchlv = 0
-    framecount = 0
-    prev_hand = None
-    pinch_threshold = 0.3
-    
-    def getpinchylv(hand_result):
-        """returns distance beween starting pinch y coord and current hand position y coord."""
-        dist = round((Controller.pinchstartycoord - hand_result.landmark[8].y)*10,1)
-        return dist
+    def reset(self):
+        self.release_drag()
+        self.armed = False
+        self.previous = None
+        self.pinch_kind = None
+        self.anchor = None
 
-    def getpinchxlv(hand_result):
-        """returns distance beween starting pinch x coord and current hand position x coord."""
-        dist = round((hand_result.landmark[8].x - Controller.pinchstartxcoord)*10,1)
-        return dist
-    
-    def changesystembrightness():
-        """sets system brightness based on 'Controller.pinchlv'."""
-        currentBrightnessLv = sbcontrol.get_brightness(display=0)/100.0
-        currentBrightnessLv += Controller.pinchlv/50.0
-        if currentBrightnessLv > 1.0:
-            currentBrightnessLv = 1.0
-        elif currentBrightnessLv < 0.0:
-            currentBrightnessLv = 0.0       
-        sbcontrol.fade_brightness(int(100*currentBrightnessLv) , start = sbcontrol.get_brightness(display=0))
-    
-    def changesystemvolume():
-        """sets system volume based on 'Controller.pinchlv'."""
-        devices = AudioUtilities.GetSpeakers()
-        interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-        volume = cast(interface, POINTER(IAudioEndpointVolume))
-        currentVolumeLv = volume.GetMasterVolumeLevelScalar()
-        currentVolumeLv += Controller.pinchlv/50.0
-        if currentVolumeLv > 1.0:
-            currentVolumeLv = 1.0
-        elif currentVolumeLv < 0.0:
-            currentVolumeLv = 0.0
-        volume.SetMasterVolumeLevelScalar(currentVolumeLv, None)
-    
-    def scrollVertical():
-        """scrolls on screen vertically."""
-        pyautogui.scroll(120 if Controller.pinchlv>0.0 else -120)
-        
-    
-    def scrollHorizontal():
-        """scrolls on screen horizontally."""
-        pyautogui.keyDown('shift')
-        pyautogui.keyDown('ctrl')
-        pyautogui.scroll(-120 if Controller.pinchlv>0.0 else 120)
-        pyautogui.keyUp('ctrl')
-        pyautogui.keyUp('shift')
+    def move_cursor(self, hand):
+        point = hand.landmark[9]
+        width, height = pyautogui.size()
+        current = (point.x * width, point.y * height)
 
-    # Locate Hand to get Cursor Position
-    # Stabilize cursor by Dampening
-    def get_position(hand_result):
-        """
-        returns coordinates of current hand position.
+        if self.previous is None:
+            self.previous = current
+            return
 
-        Locates hand to get cursor position also stabilize cursor by 
-        dampening jerky motion of hand.
+        dx = current[0] - self.previous[0]
+        dy = current[1] - self.previous[1]
+        displacement = math.hypot(dx, dy)
 
-        Returns
-        -------
-        tuple(float, float)
-        """
-        point = 9
-        position = [hand_result.landmark[point].x ,hand_result.landmark[point].y]
-        sx,sy = pyautogui.size()
-        x_old,y_old = pyautogui.position()
-        x = int(position[0]*sx)
-        y = int(position[1]*sy)
-        if Controller.prev_hand is None:
-            Controller.prev_hand = x,y
-        delta_x = x - Controller.prev_hand[0]
-        delta_y = y - Controller.prev_hand[1]
+        # Keep the anchor during tiny movements so deliberate slow
+        # motion accumulates while stationary hand jitter is ignored.
+        if displacement < 3:
+            return
 
-        distsq = delta_x**2 + delta_y**2
-        ratio = 1
-        Controller.prev_hand = [x,y]
+        self.previous = current
+        gain = min(1.8, 0.50 + displacement / 35)
+        x, y = pyautogui.position()
+        x = max(1, min(width - 2, round(x + dx * gain)))
+        y = max(1, min(height - 2, round(y + dy * gain)))
+        pyautogui.moveTo(x, y, _pause=False)
 
-        if distsq <= 25:
-            ratio = 0
-        elif distsq <= 900:
-            ratio = 0.07 * (distsq ** (1/2))
-        else:
-            ratio = 2.1
-        x , y = x_old + delta_x*ratio , y_old + delta_y*ratio
-        return (x,y)
+    def change_volume(self, step):
+        if self.volume is None:
+            from pycaw.pycaw import AudioUtilities
 
-    def pinch_control_init(hand_result):
-        """Initializes attributes for pinch gesture."""
-        Controller.pinchstartxcoord = hand_result.landmark[8].x
-        Controller.pinchstartycoord = hand_result.landmark[8].y
-        Controller.pinchlv = 0
-        Controller.prevpinchlv = 0
-        Controller.framecount = 0
-
-    # Hold final position for 5 frames to change status
-    def pinch_control(hand_result, controlHorizontal, controlVertical):
-        """
-        calls 'controlHorizontal' or 'controlVertical' based on pinch flags, 
-        'framecount' and sets 'pinchlv'.
-
-        Parameters
-        ----------
-        hand_result : Object
-            Landmarks obtained from mediapipe.
-        controlHorizontal : callback function assosiated with horizontal
-            pinch gesture.
-        controlVertical : callback function assosiated with vertical
-            pinch gesture. 
-        
-        Returns
-        -------
-        None
-        """
-        if Controller.framecount == 5:
-            Controller.framecount = 0
-            Controller.pinchlv = Controller.prevpinchlv
-
-            if Controller.pinchdirectionflag == True:
-                controlHorizontal() #x
-
-            elif Controller.pinchdirectionflag == False:
-                controlVertical() #y
-
-        lvx =  Controller.getpinchxlv(hand_result)
-        lvy =  Controller.getpinchylv(hand_result)
-            
-        if abs(lvy) > abs(lvx) and abs(lvy) > Controller.pinch_threshold:
-            Controller.pinchdirectionflag = False
-            if abs(Controller.prevpinchlv - lvy) < Controller.pinch_threshold:
-                Controller.framecount += 1
+            speakers = AudioUtilities.GetSpeakers()
+            if hasattr(speakers, "EndpointVolume"):
+                self.volume = speakers.EndpointVolume
             else:
-                Controller.prevpinchlv = lvy
-                Controller.framecount = 0
+                from ctypes import POINTER, cast
+                from comtypes import CLSCTX_ALL
+                from pycaw.pycaw import IAudioEndpointVolume
 
-        elif abs(lvx) > Controller.pinch_threshold:
-            Controller.pinchdirectionflag = True
-            if abs(Controller.prevpinchlv - lvx) < Controller.pinch_threshold:
-                Controller.framecount += 1
+                endpoint = speakers.Activate(
+                    IAudioEndpointVolume._iid_, CLSCTX_ALL, None
+                )
+                self.volume = cast(endpoint, POINTER(IAudioEndpointVolume))
+
+        level = self.volume.GetMasterVolumeLevelScalar()
+        level = max(0.0, min(1.0, level + step * 0.05))
+        self.volume.SetMasterVolumeLevelScalar(level, None)
+        return f"Volume {level:.0%}"
+
+    @staticmethod
+    def change_brightness(step):
+        import screen_brightness_control as sbc
+
+        current = sbc.get_brightness(display=0)
+        if isinstance(current, (tuple, list)):
+            current = current[0]
+        level = max(0, min(100, int(current) + step * 5))
+        sbc.set_brightness(level, display=0)
+        return f"Brightness {level}%"
+
+    def pinch(self, pose, hand, width, height):
+        tip = hand.landmark[8]
+        position = (tip.x * width, tip.y * height)
+
+        if self.pinch_kind != pose:
+            self.pinch_kind = pose
+            self.anchor = position
+            self.status = "Scroll" if pose == Gest.PINCH_MINOR else "Brightness / volume"
+            return
+
+        dx = position[0] - self.anchor[0]
+        dy = self.anchor[1] - position[1]
+        wrist, middle = hand.landmark[0], hand.landmark[9]
+        palm = math.hypot(
+            (wrist.x - middle.x) * width,
+            (wrist.y - middle.y) * height,
+        )
+        if max(abs(dx), abs(dy)) < max(8, 0.30 * palm):
+            return
+
+        horizontal = abs(dx) > abs(dy)
+        delta = dx if horizontal else dy
+        step = 1 if delta > 0 else -1
+        self.anchor = position
+
+        if pose == Gest.PINCH_MINOR:
+            if horizontal:
+                pyautogui.hscroll(step * 3, _pause=False)
+                self.status = "Horizontal scroll"
             else:
-                Controller.prevpinchlv = lvx
-                Controller.framecount = 0
+                pyautogui.scroll(step * 3, _pause=False)
+                self.status = "Vertical scroll"
+            return
 
-    def handle_controls(gesture, hand_result):  
-        """Impliments all gesture functionality."""      
-        x,y = None,None
-        if gesture != Gest.PALM :
-            x,y = Controller.get_position(hand_result)
-        
-        # flag reset
-        if gesture != Gest.FIST and Controller.grabflag:
-            Controller.grabflag = False
-            pyautogui.mouseUp(button = "left")
+        try:
+            if horizontal:
+                self.status = self.change_brightness(step)
+            else:
+                self.status = self.change_volume(step)
+        except Exception as error:
+            # Monitor and audio drivers expose different exception types.
+            name = "Brightness" if horizontal else "Volume"
+            self.status = f"{name} unavailable"
+            print(f"{name}: {error}")
 
-        if gesture != Gest.PINCH_MAJOR and Controller.pinchmajorflag:
-            Controller.pinchmajorflag = False
+    def handle(self, pose, hand, width, height):
+        if hand is None:
+            self.reset()
+            self.status = "Waiting for hand"
+            return
 
-        if gesture != Gest.PINCH_MINOR and Controller.pinchminorflag:
-            Controller.pinchminorflag = False
+        if pose is None:
+            self.previous = None
+            self.status = "Recognizing..."
+            return
 
-        # implementation
-        if gesture == Gest.V_GEST:
-            Controller.flag = True
-            pyautogui.moveTo(x, y, duration = 0.1)
+        if pose != Gest.FIST:
+            self.release_drag()
 
-        elif gesture == Gest.FIST:
-            if not Controller.grabflag : 
-                Controller.grabflag = True
-                pyautogui.mouseDown(button = "left")
-            pyautogui.moveTo(x, y, duration = 0.1)
+        if pose not in (Gest.PINCH_MINOR, Gest.PINCH_MAJOR):
+            self.pinch_kind = None
 
-        elif gesture == Gest.MID and Controller.flag:
-            pyautogui.click()
-            Controller.flag = False
+        if pose == Gest.V_GEST:
+            self.armed = True
+            self.move_cursor(hand)
+            self.status = "Move | click ready"
+            return
 
-        elif gesture == Gest.INDEX and Controller.flag:
-            pyautogui.click(button='right')
-            Controller.flag = False
+        if pose == Gest.FIST:
+            self.armed = False
+            if not self.dragging:
+                pyautogui.mouseDown(button="left", _pause=False)
+                self.dragging = True
+            self.move_cursor(hand)
+            self.status = "Dragging"
+            return
 
-        elif gesture == Gest.TWO_FINGER_CLOSED and Controller.flag:
-            pyautogui.doubleClick()
-            Controller.flag = False
-
-        elif gesture == Gest.PINCH_MINOR:
-            if Controller.pinchminorflag == False:
-                Controller.pinch_control_init(hand_result)
-                Controller.pinchminorflag = True
-            Controller.pinch_control(hand_result,Controller.scrollHorizontal, Controller.scrollVertical)
-        
-        elif gesture == Gest.PINCH_MAJOR:
-            if Controller.pinchmajorflag == False:
-                Controller.pinch_control_init(hand_result)
-                Controller.pinchmajorflag = True
-            Controller.pinch_control(hand_result,Controller.changesystembrightness, Controller.changesystemvolume)
-        
-'''
-----------------------------------------  Main Class  ----------------------------------------
-    Entry point of Gesture Controller
-'''
+        self.previous = None
+        if pose in (Gest.PINCH_MINOR, Gest.PINCH_MAJOR):
+            self.armed = False
+            self.pinch(pose, hand, width, height)
+        elif self.armed and pose in (Gest.MID, Gest.INDEX, Gest.TWO_FINGER_CLOSED):
+            self.armed = False
+            if pose == Gest.MID:
+                pyautogui.click(_pause=False)
+                self.status = "Left click"
+            elif pose == Gest.INDEX:
+                pyautogui.click(button="right", _pause=False)
+                self.status = "Right click"
+            else:
+                pyautogui.doubleClick(interval=0.08, _pause=False)
+                self.status = "Double click"
+        elif pose == Gest.PALM:
+            self.armed = False
+            self.status = "Ready"
 
 
 class GestureController:
-    """
-    Handles camera, obtain landmarks from mediapipe, entry point
-    for whole program.
-
-    Attributes
-    ----------
-    gc_mode : int
-        indicates weather gesture controller is running or not,
-        1 if running, otherwise 0.
-    cap : Object
-        object obtained from cv2, for capturing video frame.
-    CAM_HEIGHT : int
-        highet in pixels of obtained frame from camera.
-    CAM_WIDTH : int
-        width in pixels of obtained frame from camera.
-    hr_major : Object of 'HandRecog'
-        object representing major hand.
-    hr_minor : Object of 'HandRecog'
-        object representing minor hand.
-    dom_hand : bool
-        True if right hand is domaniant hand, otherwise False.
-        default True.
-    """
     gc_mode = 0
-    cap = None
-    CAM_HEIGHT = None
-    CAM_WIDTH = None
-    hr_major = None # Right Hand by default
-    hr_minor = None # Left hand by default
-    dom_hand = True
+    dom_hand = True  # Set False for left-hand pointer control.
 
-    def __init__(self):
-        """Initilaizes attributes."""
-        GestureController.gc_mode = 1
-        GestureController.cap = cv2.VideoCapture(0)
-        GestureController.CAM_HEIGHT = GestureController.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
-        GestureController.CAM_WIDTH = GestureController.cap.get(cv2.CAP_PROP_FRAME_WIDTH)
-    
-    def classify_hands(results):
-        """
-        sets 'hr_major', 'hr_minor' based on classification(left, right) of 
-        hand obtained from mediapipe, uses 'dom_hand' to decide major and
-        minor hand.
-        """
-        left , right = None,None
-        try:
-            handedness_dict = MessageToDict(results.multi_handedness[0])
-            if handedness_dict['classification'][0]['label'] == 'Right':
-                right = results.multi_hand_landmarks[0]
-            else :
-                left = results.multi_hand_landmarks[0]
-        except:
-            pass
-
-        try:
-            handedness_dict = MessageToDict(results.multi_handedness[1])
-            if handedness_dict['classification'][0]['label'] == 'Right':
-                right = results.multi_hand_landmarks[1]
-            else :
-                left = results.multi_hand_landmarks[1]
-        except:
-            pass
-        
-        if GestureController.dom_hand == True:
-            GestureController.hr_major = right
-            GestureController.hr_minor = left
-        else :
-            GestureController.hr_major = left
-            GestureController.hr_minor = right
+    def __init__(self, camera_index=0):
+        self.camera_index = camera_index
 
     def start(self):
-        """
-        Entry point of whole programm, caputres video frame and passes, obtains
-        landmark from mediapipe and passes it to 'handmajor' and 'handminor' for
-        controlling.
-        """
-        
-        handmajor = HandRecog(HLabel.MAJOR)
-        handminor = HandRecog(HLabel.MINOR)
+        major = HandRecog(HLabel.MAJOR)
+        minor = HandRecog(HLabel.MINOR)
+        controller = Controller()
+        cap = cv2.VideoCapture(self.camera_index)
+        title = "Gesture Controller"
+        paused = False
+        failures = 0
+        GestureController.gc_mode = 1
 
-        with mp_hands.Hands(max_num_hands = 2,min_detection_confidence=0.5, min_tracking_confidence=0.5) as hands:
-            while GestureController.cap.isOpened() and GestureController.gc_mode:
-                success, image = GestureController.cap.read()
+        try:
+            if not cap.isOpened():
+                raise RuntimeError(f"Cannot open camera {self.camera_index}")
 
-                if not success:
-                    print("Ignoring empty camera frame.")
-                    continue
-                
-                image = cv2.cvtColor(cv2.flip(image, 1), cv2.COLOR_BGR2RGB)
-                image.flags.writeable = False
-                results = hands.process(image)
-                
-                image.flags.writeable = True
-                image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+            with mp_hands.Hands(
+                max_num_hands=2,
+                min_detection_confidence=0.65,
+                min_tracking_confidence=0.65,
+            ) as hands:
+                while GestureController.gc_mode:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        controller.reset()
+                        major.reset()
+                        minor.reset()
+                        failures += 1
+                        if failures >= 10:
+                            print("Camera stopped delivering frames.")
+                            break
+                        time.sleep(0.03)
+                        continue
 
-                if results.multi_hand_landmarks:                   
-                    GestureController.classify_hands(results)
-                    handmajor.update_hand_result(GestureController.hr_major)
-                    handminor.update_hand_result(GestureController.hr_minor)
+                    failures = 0
+                    frame = cv2.flip(frame, 1)
+                    height, width = frame.shape[:2]
 
-                    handmajor.set_finger_state()
-                    handminor.set_finger_state()
-                    gest_name = handminor.get_gesture()
+                    if not paused:
+                        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                        rgb.flags.writeable = False
+                        result = hands.process(rgb)
+                        detected = {}
 
-                    if gest_name == Gest.PINCH_MINOR:
-                        Controller.handle_controls(gest_name, handminor.hand_result)
-                    else:
-                        gest_name = handmajor.get_gesture()
-                        Controller.handle_controls(gest_name, handmajor.hand_result)
-                    
-                    for hand_landmarks in results.multi_hand_landmarks:
-                        mp_drawing.draw_landmarks(image, hand_landmarks, mp_hands.HAND_CONNECTIONS)
-                else:
-                    Controller.prev_hand = None
-                cv2.imshow('Gesture Controller', image)
-                if cv2.waitKey(5) & 0xFF == 13:
-                    break
-        GestureController.cap.release()
-        cv2.destroyAllWindows()
+                        for label, hand in zip(
+                            result.multi_handedness or [],
+                            result.multi_hand_landmarks or [],
+                        ):
+                            side = label.classification[0].label
+                            detected[side] = hand
+                            mp_drawing.draw_landmarks(
+                                frame, hand, mp_hands.HAND_CONNECTIONS
+                            )
 
-# uncomment to run directly
-# gc1 = GestureController()
-# gc1.start()
+                        dominant = "Right" if self.dom_hand else "Left"
+                        other = "Left" if self.dom_hand else "Right"
+                        main_hand = detected.get(dominant)
+                        other_hand = detected.get(other)
+                        main_pose = major.recognize(main_hand, width, height)
+                        other_pose = minor.recognize(other_hand, width, height)
+
+                        if other_pose == Gest.PINCH_MINOR:
+                            controller.handle(other_pose, other_hand, width, height)
+                        else:
+                            controller.handle(main_pose, main_hand, width, height)
+
+                    cv2.rectangle(frame, (0, 0), (width, 62), (34, 30, 26), -1)
+                    cv2.putText(
+                        frame, "Paused" if paused else controller.status,
+                        (14, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.65,
+                        (130, 235, 185), 2, cv2.LINE_AA,
+                    )
+                    cv2.putText(
+                        frame, "Space: pause / resume    Q / Esc / Enter: exit",
+                        (14, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                        (235, 235, 235), 1, cv2.LINE_AA,
+                    )
+                    cv2.imshow(title, frame)
+                    key = cv2.waitKey(1) & 0xFF
+
+                    if key in (ord("q"), 27, 13):
+                        break
+                    if key == ord(" "):
+                        paused = not paused
+                        controller.reset()
+                        controller.status = "Ready"
+                        major.reset()
+                        minor.reset()
+                    if cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
+                        break
+
+        except pyautogui.FailSafeException:
+            print("Mouse corner emergency stop.")
+        finally:
+            try:
+                controller.reset()
+            finally:
+                GestureController.gc_mode = 0
+                cap.release()
+                cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    GestureController().start()
